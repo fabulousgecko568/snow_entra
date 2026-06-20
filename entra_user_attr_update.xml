@@ -1,0 +1,571 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<unload unload_date="2026-06-15">
+
+  <!-- ============================================================
+       UPDATE SET: Entra User Attribute Update
+       Catalog Item + Flow Designer + REST Message + OAuth Provider
+       Target: ServiceNow → Microsoft Graph API (cert-based auth)
+       Attributes: displayName, department, jobTitle, manager
+       User lookup: UPN variable on catalog item
+       ============================================================ -->
+
+  <sys_update_set action="INSERT_OR_UPDATE">
+    <sys_id>a1000000000000000000000000000001</sys_id>
+    <name>Entra User Attribute Update</name>
+    <description>Service Catalog item and Flow to update Entra ID user attributes via Microsoft Graph API using certificate-based OAuth (client assertion).</description>
+    <state>complete</state>
+    <is_default>false</is_default>
+  </sys_update_set>
+
+  <!-- ============================================================
+       OAUTH PROVIDER — Certificate / JWT Client Assertion
+       NOTE: After import, populate these credential fields manually:
+         - Client ID (Application ID from your app registration)
+         - Tenant ID
+         - JWT Signing Certificate (upload to sys_certificate)
+       The token endpoint uses client_assertion_type=jwt-bearer.
+       ============================================================ -->
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a1000000000000000000000000000010</sys_id>
+    <name>oauth_entity_a1000000000000000000000000000020</name>
+    <type>oauth_entity</type>
+    <target_name>Microsoft Graph - Certificate Auth</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="oauth_entity"&gt;
+        &lt;oauth_entity action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a1000000000000000000000000000020&lt;/sys_id&gt;
+          &lt;name&gt;Microsoft Graph - Certificate Auth&lt;/name&gt;
+          &lt;type&gt;oauth2&lt;/type&gt;
+          &lt;grant_type&gt;client_credentials&lt;/grant_type&gt;
+          &lt;token_url&gt;https://login.microsoftonline.com/YOUR_TENANT_ID/oauth2/v2.0/token&lt;/token_url&gt;
+          &lt;client_id&gt;YOUR_CLIENT_ID&lt;/client_id&gt;
+          &lt;client_secret&gt;&lt;/client_secret&gt;
+          &lt;scope&gt;https://graph.microsoft.com/.default&lt;/scope&gt;
+          &lt;comments&gt;Uses JWT client assertion (certificate). After import:
+1. Set client_id to your Entra app registration Application ID.
+2. Replace YOUR_TENANT_ID in token_url.
+3. Create a Script Include (GraphCertAssertion) to generate the signed JWT
+   and inject it as client_assertion in the token request.
+4. Upload your certificate private key to sys_certificate and reference it
+   in the Script Include.
+Token request must include:
+  grant_type=client_credentials
+  client_id={client_id}
+  scope=https://graph.microsoft.com/.default
+  client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+  client_assertion={signed_jwt}
+          &lt;/comments&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/oauth_entity&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- ============================================================
+       SCRIPT INCLUDE — GraphCertAssertion
+       Generates a signed JWT client assertion for certificate auth.
+       Requires: GlideEncrypter or a MID Server script if using RS256.
+       NOTE: ServiceNow native JS cannot RS256-sign without a MID Server
+       or a custom Java plugin. This SI provides the structure and 
+       documents the recommended pattern (MID Server REST call to a
+       local signing endpoint, or use Azure AD federated credentials).
+       Alternatively, swap to an Azure-managed identity if SNOW is on Azure.
+       ============================================================ -->
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a1000000000000000000000000000030</sys_id>
+    <name>sys_script_include_a1000000000000000000000000000040</name>
+    <type>sys_script_include</type>
+    <target_name>GraphCertAssertion</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_script_include"&gt;
+        &lt;sys_script_include action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a1000000000000000000000000000040&lt;/sys_id&gt;
+          &lt;name&gt;GraphCertAssertion&lt;/name&gt;
+          &lt;api_name&gt;global.GraphCertAssertion&lt;/api_name&gt;
+          &lt;active&gt;true&lt;/active&gt;
+          &lt;access&gt;public&lt;/access&gt;
+          &lt;script&gt;
+var GraphCertAssertion = Class.create();
+GraphCertAssertion.prototype = {
+    initialize: function() {
+        // Pull config from System Properties (set these after import)
+        this.tenantId   = gs.getProperty('entra.graph.tenant_id', 'YOUR_TENANT_ID');
+        this.clientId   = gs.getProperty('entra.graph.client_id', 'YOUR_CLIENT_ID');
+        this.thumbprint = gs.getProperty('entra.graph.cert_thumbprint', 'YOUR_CERT_THUMBPRINT');
+        // MID Server name if using MID-based signing (recommended for RS256)
+        this.midServer  = gs.getProperty('entra.graph.mid_server', '');
+    },
+
+    /**
+     * Fetches an OAuth token using client_assertion (JWT signed with certificate).
+     *
+     * PATTERN A (recommended): Delegate JWT signing to a MID Server sidecar
+     *   script or a lightweight local HTTP endpoint that has access to the
+     *   private key. Call it here via GlideHTTPRequest, get back the signed JWT,
+     *   then POST to the token endpoint.
+     *
+     * PATTERN B: Use Federated Identity Credentials on the Entra app registration
+     *   with a managed identity, removing the need to handle private keys in SNOW.
+     *
+     * PATTERN C (dev/test only): Store the PKCS8 key in an encrypted sys_property
+     *   and use a Java-backed Script Include (requires custom scoped app plugin).
+     *
+     * This implementation shows the token POST structure. Wire in your chosen
+     * signing approach in _buildClientAssertion().
+     */
+    getAccessToken: function() {
+        var signedJwt = this._buildClientAssertion();
+        if (!signedJwt) {
+            gs.error('GraphCertAssertion: Failed to build client assertion JWT');
+            return null;
+        }
+
+        var tokenUrl = 'https://login.microsoftonline.com/' + this.tenantId + '/oauth2/v2.0/token';
+        var body = 'grant_type=client_credentials'
+                 + '&client_id=' + encodeURIComponent(this.clientId)
+                 + '&scope=' + encodeURIComponent('https://graph.microsoft.com/.default')
+                 + '&client_assertion_type=' + encodeURIComponent('urn:ietf:params:oauth:client-assertion-type:jwt-bearer')
+                 + '&client_assertion=' + encodeURIComponent(signedJwt);
+
+        var req = new sn_ws.RESTMessageV2();
+        req.setEndpoint(tokenUrl);
+        req.setHttpMethod('POST');
+        req.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+        req.setRequestBody(body);
+
+        var resp = req.execute();
+        if (resp.getStatusCode() == 200) {
+            var json = JSON.parse(resp.getBody());
+            return json.access_token;
+        } else {
+            gs.error('GraphCertAssertion: Token request failed ' + resp.getStatusCode() + ' ' + resp.getBody());
+            return null;
+        }
+    },
+
+    /**
+     * Build and RS256-sign the JWT client assertion.
+     * Replace this stub with your chosen signing pattern (see above).
+     * Header must include x5t (base64url SHA-1 thumbprint of cert).
+     */
+    _buildClientAssertion: function() {
+        var now = Math.floor(new Date().getTime() / 1000);
+        var header = {
+            alg: 'RS256',
+            typ: 'JWT',
+            x5t: this.thumbprint   // base64url of cert SHA-1 thumbprint
+        };
+        var claims = {
+            aud: 'https://login.microsoftonline.com/' + this.tenantId + '/oauth2/v2.0/token',
+            iss: this.clientId,
+            sub: this.clientId,
+            jti: gs.generateGUID(),
+            nbf: now,
+            exp: now + 600           // 10 min validity is sufficient
+        };
+
+        // TODO: Replace with actual RS256 signing via your chosen pattern.
+        // Return the signed JWT string.
+        gs.warn('GraphCertAssertion._buildClientAssertion: Signing stub — wire in RS256 implementation.');
+        return null;
+    },
+
+    type: 'GraphCertAssertion'
+};
+          &lt;/script&gt;
+        &lt;/sys_script_include&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- ============================================================
+       REST MESSAGE — Microsoft Graph User Operations
+       Two HTTP methods:
+         1. GET  /users/{upn}          — resolve UPN → object ID
+         2. PATCH /users/{id}          — update attributes
+       Auth injected via Script Include (GraphCertAssertion) in flow,
+       not via SNOW's built-in OAuth profile (cert assertion requires
+       custom token fetch — see Script Include above).
+       ============================================================ -->
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a1000000000000000000000000000050</sys_id>
+    <name>sys_rest_message_a1000000000000000000000000000060</name>
+    <type>sys_rest_message</type>
+    <target_name>Microsoft Graph - User Operations</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_rest_message"&gt;
+        &lt;sys_rest_message action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a1000000000000000000000000000060&lt;/sys_id&gt;
+          &lt;name&gt;Microsoft Graph - User Operations&lt;/name&gt;
+          &lt;description&gt;REST Message for Microsoft Graph API user operations (lookup and attribute update). Auth token injected per-request by GraphCertAssertion Script Include.&lt;/description&gt;
+          &lt;endpoint&gt;https://graph.microsoft.com/v1.0&lt;/endpoint&gt;
+          &lt;authentication_type&gt;no_authentication&lt;/authentication_type&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/sys_rest_message&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- REST Method: GET User by UPN -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a1000000000000000000000000000070</sys_id>
+    <name>sys_rest_message_fn_a1000000000000000000000000000080</name>
+    <type>sys_rest_message_fn</type>
+    <target_name>Get User by UPN</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_rest_message_fn"&gt;
+        &lt;sys_rest_message_fn action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a1000000000000000000000000000080&lt;/sys_id&gt;
+          &lt;name&gt;Get User by UPN&lt;/name&gt;
+          &lt;rest_message&gt;a1000000000000000000000000000060&lt;/rest_message&gt;
+          &lt;http_method&gt;get&lt;/http_method&gt;
+          &lt;endpoint&gt;https://graph.microsoft.com/v1.0/users/${upn}?$select=id,displayName,department,jobTitle,manager&lt;/endpoint&gt;
+          &lt;content&gt;&lt;/content&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/sys_rest_message_fn&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- REST Method: PATCH User Attributes -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a1000000000000000000000000000090</sys_id>
+    <name>sys_rest_message_fn_a10000000000000000000000000000a0</name>
+    <type>sys_rest_message_fn</type>
+    <target_name>Update User Attributes</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_rest_message_fn"&gt;
+        &lt;sys_rest_message_fn action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000a0&lt;/sys_id&gt;
+          &lt;name&gt;Update User Attributes&lt;/name&gt;
+          &lt;rest_message&gt;a1000000000000000000000000000060&lt;/rest_message&gt;
+          &lt;http_method&gt;patch&lt;/http_method&gt;
+          &lt;endpoint&gt;https://graph.microsoft.com/v1.0/users/${user_id}&lt;/endpoint&gt;
+          &lt;content&gt;${patch_body}&lt;/content&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/sys_rest_message_fn&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- ============================================================
+       SERVICE CATALOG ITEM
+       Variables:
+         - target_upn        (string, required) — UPN of user to update
+         - new_display_name  (string, optional)
+         - new_department    (string, optional)
+         - new_job_title     (string, optional)
+         - new_manager_upn   (string, optional) — manager's UPN; 
+                              flow resolves to Graph directoryObject ref
+       ============================================================ -->
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000b0</sys_id>
+    <name>sc_cat_item_a10000000000000000000000000000c0</name>
+    <type>sc_cat_item</type>
+    <target_name>Update Entra User Attributes</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sc_cat_item"&gt;
+        &lt;sc_cat_item action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000c0&lt;/sys_id&gt;
+          &lt;name&gt;Update Entra User Attributes&lt;/name&gt;
+          &lt;short_description&gt;Update a user's displayName, department, jobTitle, or manager in Microsoft Entra ID (Azure AD) via Microsoft Graph API.&lt;/short_description&gt;
+          &lt;description&gt;Submits a request to update one or more identity attributes for an Entra ID user. Provide the user's UPN and the attributes you wish to change. Only populated fields will be updated (partial PATCH).&lt;/description&gt;
+          &lt;category&gt;Identity Management&lt;/category&gt;
+          &lt;active&gt;true&lt;/active&gt;
+          &lt;workflow&gt;a10000000000000000000000000000e0&lt;/workflow&gt;
+        &lt;/sc_cat_item&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- Catalog Variable: target_upn -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000d0</sys_id>
+    <name>item_option_new_a10000000000000000000000000000d1</name>
+    <type>item_option_new</type>
+    <target_name>target_upn</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="item_option_new"&gt;
+        &lt;item_option_new action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000d1&lt;/sys_id&gt;
+          &lt;cat_item&gt;a10000000000000000000000000000c0&lt;/cat_item&gt;
+          &lt;name&gt;target_upn&lt;/name&gt;
+          &lt;question_text&gt;Target User UPN&lt;/question_text&gt;
+          &lt;instructions&gt;Enter the full User Principal Name (UPN) of the user to update (e.g. jsmith@contoso.com).&lt;/instructions&gt;
+          &lt;type&gt;6&lt;/type&gt; &lt;!-- Single Line Text --&gt;
+          &lt;mandatory&gt;true&lt;/mandatory&gt;
+          &lt;order&gt;100&lt;/order&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/item_option_new&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- Catalog Variable: new_display_name -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000d2</sys_id>
+    <name>item_option_new_a10000000000000000000000000000d3</name>
+    <type>item_option_new</type>
+    <target_name>new_display_name</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="item_option_new"&gt;
+        &lt;item_option_new action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000d3&lt;/sys_id&gt;
+          &lt;cat_item&gt;a10000000000000000000000000000c0&lt;/cat_item&gt;
+          &lt;name&gt;new_display_name&lt;/name&gt;
+          &lt;question_text&gt;New Display Name&lt;/question_text&gt;
+          &lt;instructions&gt;Leave blank to keep current value.&lt;/instructions&gt;
+          &lt;type&gt;6&lt;/type&gt;
+          &lt;mandatory&gt;false&lt;/mandatory&gt;
+          &lt;order&gt;200&lt;/order&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/item_option_new&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- Catalog Variable: new_department -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000d4</sys_id>
+    <name>item_option_new_a10000000000000000000000000000d5</name>
+    <type>item_option_new</type>
+    <target_name>new_department</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="item_option_new"&gt;
+        &lt;item_option_new action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000d5&lt;/sys_id&gt;
+          &lt;cat_item&gt;a10000000000000000000000000000c0&lt;/cat_item&gt;
+          &lt;name&gt;new_department&lt;/name&gt;
+          &lt;question_text&gt;New Department&lt;/question_text&gt;
+          &lt;instructions&gt;Leave blank to keep current value.&lt;/instructions&gt;
+          &lt;type&gt;6&lt;/type&gt;
+          &lt;mandatory&gt;false&lt;/mandatory&gt;
+          &lt;order&gt;300&lt;/order&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/item_option_new&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- Catalog Variable: new_job_title -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000d6</sys_id>
+    <name>item_option_new_a10000000000000000000000000000d7</name>
+    <type>item_option_new</type>
+    <target_name>new_job_title</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="item_option_new"&gt;
+        &lt;item_option_new action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000d7&lt;/sys_id&gt;
+          &lt;cat_item&gt;a10000000000000000000000000000c0&lt;/cat_item&gt;
+          &lt;name&gt;new_job_title&lt;/name&gt;
+          &lt;question_text&gt;New Job Title&lt;/question_text&gt;
+          &lt;instructions&gt;Leave blank to keep current value.&lt;/instructions&gt;
+          &lt;type&gt;6&lt;/type&gt;
+          &lt;mandatory&gt;false&lt;/mandatory&gt;
+          &lt;order&gt;400&lt;/order&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/item_option_new&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- Catalog Variable: new_manager_upn -->
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000d8</sys_id>
+    <name>item_option_new_a10000000000000000000000000000d9</name>
+    <type>item_option_new</type>
+    <target_name>new_manager_upn</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="item_option_new"&gt;
+        &lt;item_option_new action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000d9&lt;/sys_id&gt;
+          &lt;cat_item&gt;a10000000000000000000000000000c0&lt;/cat_item&gt;
+          &lt;name&gt;new_manager_upn&lt;/name&gt;
+          &lt;question_text&gt;New Manager UPN&lt;/question_text&gt;
+          &lt;instructions&gt;Enter the UPN of the new manager (e.g. mjones@contoso.com). Leave blank to keep current manager.&lt;/instructions&gt;
+          &lt;type&gt;6&lt;/type&gt;
+          &lt;mandatory&gt;false&lt;/mandatory&gt;
+          &lt;order&gt;500&lt;/order&gt;
+          &lt;active&gt;true&lt;/active&gt;
+        &lt;/item_option_new&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- ============================================================
+       FLOW DESIGNER DEFINITION (sys_hub_flow)
+       Flow logic (documented here; wire in Flow Designer after import):
+
+       TRIGGER: Service Catalog — RITM created/approved for
+                sc_cat_item a10000000000000000000000000000c0
+
+       STEP 1 — Script step: Get OAuth token
+         var assertion = new GraphCertAssertion();
+         var token = assertion.getAccessToken();
+         // Output: token (string)
+
+       STEP 2 — REST step: GET /users/{target_upn}
+         REST Message:  Microsoft Graph - User Operations
+         HTTP Method:   Get User by UPN
+         Variable sub:  upn = trigger.sc_variables.target_upn
+         Header:        Authorization = Bearer {step1.token}
+         Output:        user_id = JSON.parse(response.body).id
+
+       STEP 3 — Script step: Build PATCH body
+         // Only include fields with non-empty catalog values (partial PATCH)
+         var patch = {};
+         var vars = trigger.sc_variables;
+         if (vars.new_display_name) patch.displayName = vars.new_display_name;
+         if (vars.new_department)   patch.department   = vars.new_department;
+         if (vars.new_job_title)    patch.jobTitle     = vars.new_job_title;
+         if (vars.new_manager_upn) {
+           // Manager must be set via separate endpoint:
+           // PUT /users/{id}/manager/$ref  body: {"@odata.id": "https://graph.microsoft.com/v1.0/users/{manager_id}"}
+           // Resolve manager UPN to ID first (additional GET step), then set flag.
+           patch._setManager = true;
+           patch._managerUpn = vars.new_manager_upn;
+         }
+         // Output: patch_body = JSON.stringify(patch), set_manager flag
+
+       STEP 4 — REST step: PATCH /users/{user_id}  (if any scalar attrs)
+         REST Message:  Microsoft Graph - User Operations
+         HTTP Method:   Update User Attributes
+         Variable sub:  user_id = step2.user_id
+                        patch_body = step3.patch_body
+         Header:        Authorization = Bearer {step1.token}
+                        Content-Type  = application/json
+
+       STEP 5 (conditional) — If set_manager = true:
+         STEP 5a — REST step: GET /users/{new_manager_upn} → manager_id
+         STEP 5b — REST step: PUT /users/{user_id}/manager/$ref
+                   Body: {"@odata.id":"https://graph.microsoft.com/v1.0/users/{manager_id}"}
+                   Header: Authorization = Bearer {step1.token}
+
+       STEP 6 — Script step: Evaluate responses
+         Check HTTP status codes from steps 4/5b.
+         204 = success (Graph PATCH/PUT returns no body on success).
+         Set RITM work notes with result.
+         Close RITM if successful; reopen with error detail if not.
+
+       ============================================================ -->
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000e0</sys_id>
+    <name>sys_hub_flow_a10000000000000000000000000000e0</name>
+    <type>sys_hub_flow</type>
+    <target_name>Entra User Attribute Update Flow</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_hub_flow"&gt;
+        &lt;sys_hub_flow action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000e0&lt;/sys_id&gt;
+          &lt;name&gt;Entra User Attribute Update Flow&lt;/name&gt;
+          &lt;description&gt;Triggered by Service Catalog RITM. Fetches a Graph API token via certificate assertion, resolves the target UPN to an Entra object ID, builds a partial PATCH payload from non-empty catalog variables, updates scalar attributes, and (if provided) updates the manager via the $ref endpoint. See flow comments for step-by-step wiring instructions in Flow Designer.&lt;/description&gt;
+          &lt;active&gt;true&lt;/active&gt;
+          &lt;run_as&gt;user&lt;/run_as&gt;
+          &lt;trigger_type&gt;RECORDCHANGED&lt;/trigger_type&gt;
+          &lt;trigger_table&gt;sc_req_item&lt;/trigger_table&gt;
+          &lt;trigger_condition&gt;cat_item=a10000000000000000000000000000c0^state=1&lt;/trigger_condition&gt;
+          &lt;internal_name&gt;global.entra_user_attribute_update_flow&lt;/internal_name&gt;
+        &lt;/sys_hub_flow&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <!-- ============================================================
+       SYSTEM PROPERTIES (placeholders — populate after import)
+       ============================================================ -->
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000f0</sys_id>
+    <name>sys_properties_a10000000000000000000000000000f1</name>
+    <type>sys_properties</type>
+    <target_name>entra.graph.tenant_id</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_properties"&gt;
+        &lt;sys_properties action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000f1&lt;/sys_id&gt;
+          &lt;name&gt;entra.graph.tenant_id&lt;/name&gt;
+          &lt;value&gt;YOUR_TENANT_ID&lt;/value&gt;
+          &lt;description&gt;Entra ID Tenant ID (GUID) for Microsoft Graph API auth.&lt;/description&gt;
+          &lt;type&gt;string&lt;/type&gt;
+        &lt;/sys_properties&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000f2</sys_id>
+    <name>sys_properties_a10000000000000000000000000000f3</name>
+    <type>sys_properties</type>
+    <target_name>entra.graph.client_id</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_properties"&gt;
+        &lt;sys_properties action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000f3&lt;/sys_id&gt;
+          &lt;name&gt;entra.graph.client_id&lt;/name&gt;
+          &lt;value&gt;YOUR_CLIENT_ID&lt;/value&gt;
+          &lt;description&gt;Application (client) ID of the Entra app registration.&lt;/description&gt;
+          &lt;type&gt;string&lt;/type&gt;
+        &lt;/sys_properties&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000f4</sys_id>
+    <name>sys_properties_a10000000000000000000000000000f5</name>
+    <type>sys_properties</type>
+    <target_name>entra.graph.cert_thumbprint</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_properties"&gt;
+        &lt;sys_properties action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000f5&lt;/sys_id&gt;
+          &lt;name&gt;entra.graph.cert_thumbprint&lt;/name&gt;
+          &lt;value&gt;YOUR_CERT_THUMBPRINT_BASE64URL&lt;/value&gt;
+          &lt;description&gt;Base64url-encoded SHA-1 thumbprint of the certificate uploaded to the Entra app registration. Used as x5t header in JWT client assertion.&lt;/description&gt;
+          &lt;type&gt;string&lt;/type&gt;
+        &lt;/sys_properties&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+  <sys_update_xml action="INSERT_OR_UPDATE">
+    <sys_id>a10000000000000000000000000000f6</sys_id>
+    <name>sys_properties_a10000000000000000000000000000f7</name>
+    <type>sys_properties</type>
+    <target_name>entra.graph.mid_server</target_name>
+    <payload>
+      &lt;?xml version="1.0" encoding="UTF-8"?&gt;
+      &lt;record_update table="sys_properties"&gt;
+        &lt;sys_properties action="INSERT_OR_UPDATE"&gt;
+          &lt;sys_id&gt;a10000000000000000000000000000f7&lt;/sys_id&gt;
+          &lt;name&gt;entra.graph.mid_server&lt;/name&gt;
+          &lt;value&gt;&lt;/value&gt;
+          &lt;description&gt;MID Server name to use for RS256 JWT signing if using MID-based signing pattern. Leave blank if using an alternative signing approach.&lt;/description&gt;
+          &lt;type&gt;string&lt;/type&gt;
+        &lt;/sys_properties&gt;
+      &lt;/record_update&gt;
+    </payload>
+  </sys_update_xml>
+
+</unload>
